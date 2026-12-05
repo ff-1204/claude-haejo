@@ -12,7 +12,34 @@ const path = require('path');
 const here = __dirname;
 const script = path.join(here, '..', 'scripts', 'status.js');
 const scoreScript = path.join(here, '..', 'scripts', 'score.js');
-const run = (args, cwd = here) => spawnSync(process.execPath, [script, ...args], { cwd, encoding: 'utf8' });
+// Windows에서 방금 쓴 파일을 실시간 검사 같은 것이 잠깐 잡으면, 파일 열기·복사가 UNKNOWN·EBUSY·EPERM으로 실패하거나
+// 자식 프로세스가 아예 안 뜬다(status null). 그럴 때만 100ms씩 몇 번 다시 해 본다(status.js와 같은 규칙).
+const LOCKED = new Set(['UNKNOWN', 'EBUSY', 'EPERM', 'EACCES']);
+const RETRIES = 5;
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function retryFs(fn) {
+  for (let i = 0; ; i++) {
+    try { return fn(); } catch (e) {
+      if (i >= RETRIES || !LOCKED.has(e.code)) throw e;
+      pause(100);
+    }
+  }
+}
+// 다시 해도 자식이 안 떴으면 까닭(error.code·signal)을 찍고, stdout·stderr를 빈 글로 채워 시험이 TypeError로 죽지 않게 한다
+function spawnRetry(cmd, args, opts) {
+  let r;
+  for (let i = 0; i <= RETRIES; i++) {
+    r = spawnSync(cmd, args, opts);
+    if (r.error ? r.error.code === 'ENOENT' : r.status !== null) break;
+    pause(100);
+  }
+  if (r.error || r.status === null) {
+    const code = r.error ? r.error.code || r.error.message : '-';
+    console.log(`자식 프로세스 실패: ${path.basename(cmd)} ${args.slice(0, 3).join(' ')} (status ${r.status} · error ${code} · signal ${r.signal || '-'})`);
+  }
+  return { ...r, stdout: r.stdout || '', stderr: r.stderr || '' };
+}
+const run = (args, cwd = here) => spawnRetry(process.execPath, [script, ...args], { cwd, encoding: 'utf8' });
 const norm = (s) => s.replace(/\r\n/g, '\n').trimEnd();
 let failed = 0;
 const temps = [];
@@ -28,11 +55,11 @@ function copyPlan() {
   temps.push(root);
   const dst = path.join(root, 'plan');
   fs.mkdirSync(dst);
-  for (const n of fs.readdirSync(path.join(here, 'plan'))) fs.copyFileSync(path.join(here, 'plan', n), path.join(dst, n));
+  for (const n of fs.readdirSync(path.join(here, 'plan'))) retryFs(() => fs.copyFileSync(path.join(here, 'plan', n), path.join(dst, n)));
   return root;
 }
-const readU = (p) => fs.readFileSync(p, 'utf8');
-const writeU = (p, s) => fs.writeFileSync(p, s, 'utf8');
+const readU = (p) => retryFs(() => fs.readFileSync(p, 'utf8'));
+const writeU = (p, s) => retryFs(() => fs.writeFileSync(p, s, 'utf8'));
 const want = norm(readU(path.join(here, 'expected-status.md')));
 
 // 1) 기대 출력과 같은가 (priority·로드맵이 낡음, 다음은 M2-3, 사용자 몫 M2-2)
@@ -52,7 +79,7 @@ check('--prefix 없는 절', p.status === 0 && p.stdout.includes('최신 (순서
 {
   const root = copyPlan();
   const dir = path.join(root, 'plan');
-  fs.renameSync(path.join(dir, 'checklist.md'), path.join(dir, '체크리스트.md'));
+  retryFs(() => fs.renameSync(path.join(dir, 'checklist.md'), path.join(dir, '체크리스트.md')));
   const pf = path.join(dir, 'personas.md');
   writeU(pf, readU(pf).replace(/^> 문서: .*\n/m, ''));
   const c = run(['plan'], root);
@@ -72,7 +99,7 @@ check('--prefix 없는 절', p.status === 0 && p.stdout.includes('최신 (순서
   const s = run(['plan'], root);
   check('일부만 세기 (조각 기준)', s.status === 0 && s.stdout.includes('- 시나리오: 단계 2 · ✅ 1 · 🔜 0 · 일부만 1 · ❌ 0\n'), s.stdout + s.stderr);
   // score.js도 같은 줄을 같은 규칙으로 센다: F03의 🔜는 2단계 한 번뿐
-  const sc = spawnSync(process.execPath, [scoreScript, sf], { encoding: 'utf8' });
+  const sc = spawnRetry(process.execPath, [scoreScript, sf], { encoding: 'utf8' });
   check('score.js와 같은 수', sc.status === 0 && /\| 1 \| F03-01 \| 1 \| 1 \|/.test(sc.stdout), sc.stdout + sc.stderr);
 }
 
@@ -82,7 +109,7 @@ if (!hasGit) console.log('건너뜀: git 시각 시험 (git 없음)');
 else {
   const root = copyPlan();
   const dir = path.join(root, 'plan');
-  const git = (args, date) => spawnSync('git', ['-C', dir, '-c', 'user.name=test', '-c', 'user.email=test@example.com',
+  const git = (args, date) => spawnRetry('git', ['-C', dir, '-c', 'user.name=test', '-c', 'user.email=test@example.com',
     '-c', 'commit.gpgsign=false', '-c', 'core.autocrlf=false', ...args], {
     encoding: 'utf8',
     env: date ? { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } : process.env,
@@ -102,7 +129,7 @@ else {
   const rf = path.join(dir, 'roadmap.md');
   writeU(rf, readU(rf) + '\n손으로 더한 줄\n');
   const t = new Date(2026, 10, 6, 10, 0);
-  fs.utimesSync(rf, t, t);
+  retryFs(() => fs.utimesSync(rf, t, t));
   const g2 = run(['plan'], root);
   const out = g2.stdout;
   check('git: 손으로 고친 문서 경고', c2.status === 0
@@ -187,7 +214,10 @@ for (const [name, args] of bad) {
   check(name, b.status === 1 && b.stdout === '' && b.stderr.includes('오류'), `status ${b.status}\n${b.stdout}${b.stderr}`);
 }
 
-for (const t of temps) fs.rmSync(t, { recursive: true, force: true });
+// 임시 폴더 지우기는 잠겨 있으면 몇 번 다시 하고, 그래도 안 되면 경고만 한다(시험 결과와 무관)
+for (const t of temps) {
+  try { fs.rmSync(t, { recursive: true, force: true, maxRetries: RETRIES, retryDelay: 100 }); } catch (e) { console.log(`경고: 임시 폴더를 못 지움 ${t} (${e.code})`); }
+}
 if (failed) {
   console.log(`\n${failed}개 실패`);
   process.exit(1);
