@@ -36,8 +36,38 @@ function parseArgs(argv) {
   return opts;
 }
 
+// Windows에서 방금 쓴 파일을 실시간 검사 같은 것이 잠깐 잡으면, 열기가 UNKNOWN·EBUSY·EPERM으로 실패하거나
+// 자식 프로세스가 아예 안 뜬다(status null). 그럴 때만 100ms씩 몇 번 다시 해 본다. 출력은 바뀌지 않는다.
+const LOCKED = new Set(['UNKNOWN', 'EBUSY', 'EPERM', 'EACCES']);
+const RETRIES = 5;
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+function retryFs(fn) {
+  for (let i = 0; ; i++) {
+    try { return fn(); } catch (e) {
+      if (i >= RETRIES || !LOCKED.has(e.code)) throw e;
+      pause(100);
+    }
+  }
+}
+function spawnRetry(cmd, args, opts) {
+  let r;
+  for (let i = 0; i <= RETRIES; i++) {
+    r = spawnSync(cmd, args, opts);
+    // 명령이 없으면(ENOENT) 다시 해도 소용없다. 자식이 끝까지 돌아 status를 냈으면 그대로 쓴다
+    if (r.error ? r.error.code === 'ENOENT' : r.status !== null) break;
+    pause(100);
+  }
+  return r;
+}
+// 자식이 실패한 까닭: stderr 첫 줄과 status·error.code·signal (다음에 원인을 볼 수 있게)
+function why(r) {
+  const first = (r.stderr || '').trim().split('\n')[0];
+  const code = r.error ? r.error.code || r.error.message : '-';
+  return `${first || 'stderr 없음'} (status ${r.status} · error ${code} · signal ${r.signal || '-'})`;
+}
+
 const slash = (p) => p.split(path.sep).join('/');
-const read = (p) => (p && fs.existsSync(p) ? fs.readFileSync(p, 'utf8').replace(/\r\n/g, '\n') : null);
+const read = (p) => (p && fs.existsSync(p) ? retryFs(() => fs.readFileSync(p, 'utf8')).replace(/\r\n/g, '\n') : null);
 const TIME = /(\d{4}-\d{2}-\d{2} \d{2}:\d{2})/;
 // 맨 위 인용 블록에서 "> <이름>: 시각" 줄을 찾는다. 없으면 null
 function quoteTime(text, name, from = 0) {
@@ -82,7 +112,7 @@ function findChecklist(dir, personas, given) {
     }
   }
   // 기획 문서 네 개는 빼고 찾는다(persona-checklist-map.md도 "checklist"가 들어 있어 체크리스트로 잡히면 안 된다)
-  const hit = fs.readdirSync(dir).find((n) => !PLAN_DOCS.includes(n) && /checklist.*\.md$|^체크리스트.*\.md$/i.test(n));
+  const hit = retryFs(() => fs.readdirSync(dir)).find((n) => !PLAN_DOCS.includes(n) && /checklist.*\.md$|^체크리스트.*\.md$/i.test(n));
   return hit ? path.join(dir, hit) : null;
 }
 
@@ -145,7 +175,7 @@ function milestones(text) {
 // git이 없거나 기획 폴더가 저장소 밖이면 아무것도 하지 않는다.
 const GIT_GRACE_MIN = 60;
 function gitOut(dir, args) {
-  const r = spawnSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+  const r = spawnRetry('git', ['-C', dir, ...args], { encoding: 'utf8' });
   return r.error || r.status !== 0 ? null : r.stdout.trim();
 }
 function changedAt(dir, name) {
@@ -153,7 +183,7 @@ function changedAt(dir, name) {
   if (!fs.existsSync(p)) return null;
   const dirty = gitOut(dir, ['status', '--porcelain', '--', name]);
   if (dirty === null) return null;
-  if (dirty) return { time: fs.statSync(p).mtime, dirty: true };
+  if (dirty) return { time: retryFs(() => fs.statSync(p)).mtime, dirty: true };
   const iso = gitOut(dir, ['log', '-1', '--format=%cI', '--', name]);
   return iso ? { time: new Date(iso), dirty: false } : null;
 }
@@ -212,7 +242,7 @@ function tableRows(text, need) {
 }
 // score.js를 자식 프로세스로 돌려 머리 수와 🔜 표(묶음 → 점수)를 읽는다. 못 읽으면 { error }
 function runScore(scenariosPath, args) {
-  const r = spawnSync(process.execPath, [SCORE_JS, scenariosPath, ...args], { encoding: 'utf8' });
+  const r = spawnRetry(process.execPath, [SCORE_JS, scenariosPath, ...args], { encoding: 'utf8' });
   if (r.error || r.status !== 0) return { error: `score.js 실패: ${(r.stderr || '').trim().split('\n')[0] || r.status}` };
   const head = r.stdout.match(/번호 없는 단계 (\d+) · 표시 없는 단계 (\d+)/);
   const pend = r.stdout.split('## 이미 된 것')[0];
